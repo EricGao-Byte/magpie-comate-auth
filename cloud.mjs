@@ -448,10 +448,11 @@ export function cloudHooks(hooks, options = {}, shared) {
         }
         // A fresh task cannot refer to the old task's attached images or native result IDs.
         // For text transcripts, keep earlier client results as history and send no receipts.
-        const restartCorrection = normalized.images.size ? null : async format => {
+        const restartCorrection = normalized.images.size ? null : async (format, emittedAnswerText) => {
           signal.throwIfAborted()
           const systemReminder = nativeInstructions(request.toolSpec, true) + format +
-            "\nReuse actual tool results in the transcript where they answer the latest turn. Do not repeat actions just to reproduce an already returned result."
+            "\nReuse actual tool results in the transcript where they answer the latest turn. Do not repeat actions just to reproduce an already returned result." +
+            (emittedAnswerText ? " The client already received introductory assistant text. Continue directly with the next complete tool call, or with new information if no tool call is possible." : "")
           const fresh = await startTask()
           const response = await post(API + "/execute", {
             ...executeInput, ...fresh, query: systemReminder + transcript(), systemReminder,
@@ -658,7 +659,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 nativeCalls.length = nativeStart
                 preferText = missingArgument
                 format = correctionFormat(spec, nextTerminalJson)
-                if (nextTerminalJson && restartCorrection && !restarted && !emittedAnswerText) {
+                if (nextTerminalJson && restartCorrection && !restarted) {
                   // The old task still emits incomplete native calls with tools disabled.
                   // Leave those undispatched calls behind and use the remaining execute
                   // for a text correction with the client transcript in a fresh task.
@@ -793,7 +794,8 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   const canReturnSafeAutoProse = !initialText && spec.choice === "auto" && !completed.length && !batch.length && parsed.safeContent
                     && (formatRegenerations >= MAX_FORMAT_REGENERATIONS || correction + 1 >= executeLimit)
                   if (canReturnSafeAutoProse) {
-                    yield frame({ kind: "text-delta", delta: parsed.safeContent })
+                    const prefix = restarted && emittedAnswerText ? "\n\n" : ""
+                    yield frame({ kind: "text-delta", delta: prefix + parsed.safeContent })
                     turn.outcome = "completed"
                     yield frame({ type: "task_done", status: "completed" })
                     return
@@ -816,7 +818,12 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   if (unmatched.length) throw new Error("Conflicting native and text tool calls")
                 } else completed.push(...validated)
                 const text = initialText ? parsed.text : parsed.content
-                if (text && !discardNativeCommentary) yield frame({ kind: "text-delta", delta: text })
+                const resumesVisibleText = restarted && emittedAnswerText
+                // A restarted task may emit a second introduction before the tool call.
+                // The first introduction already reached the client, so retain it alone.
+                if (text && !discardNativeCommentary && !(resumesVisibleText && completed.length)) {
+                  yield frame({ kind: "text-delta", delta: resumesVisibleText ? "\n\n" + text : text })
+                }
               }
               if (!hasAnswer && !completed.length) throw new Error("Comate completed without an answer or tool call")
               if (completed.length) yield frame({ kind: "text-delta", delta: spec.startTag + JSON.stringify(completed) + spec.endTag })
@@ -832,7 +839,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
         terminalJson = nextTerminalJson
         if (restart) {
           restarted = true
-          body = await restartCorrection(format)
+          body = await restartCorrection(format, emittedAnswerText)
         } else body = await correctContract(results, format, formatFeedback, preferText)
       }
     } catch (error) {

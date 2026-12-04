@@ -298,21 +298,46 @@ for (const stream of [false,true]) test(`a format retry that returns missing nat
   assert.notEqual(fresh.taskId,initial.taskId)
 })
 
-test('visible assistant text keeps the last mixed-recovery attempt on the original task',async()=>{
-  const visible={content:{type:'ANSWER',detail:{delta:'Checking the fixture.'}}}
+for (const stream of [false,true]) test(`visible commentary does not strand a repeatedly incomplete read call (stream=${stream})`,async()=>{
+  const commentary='我先看一下这个文件，再根据读到的内容继续。'
+  const visible={content:{type:'ANSWER',detail:{delta:commentary}}}
+  const read={type:'function',function:{name:'read',parameters:{type:'object',properties:{file_path:{type:'string'}},required:['file_path'],additionalProperties:false}}}
+  const args={file_path:'scratch/fixture.txt'}
+  const missing=id=>call('read',{current_parameter_status:'file_path'},id)
+  const messages=[{role:'user',content:'读取 scratch/fixture.txt 并回报内容。'}]
   const f=await fixture([
-    ()=>[visible,call('bash',{},'first-missing'),done],
-    rejectedClosingMarker,
-    ()=>[call('bash',{},'last-missing'),done],
-    body=>toolBlock(body,'bash',{command:'printf visible_fixture'}),
+    ()=>[visible,missing('initial-missing-path'),done],
+    ()=>[missing('correction-missing-path'),done],
+    ()=>[missing('argument-retry-missing-path'),done],
+    body=>{
+      assert.equal(body.isFirstQuery,true)
+      assert.deepEqual(body.tools,[])
+      assert.deepEqual(body.toolUseResults,[])
+      assert.match(body.query,/scratch\/fixture\.txt/)
+      assert.match(body.systemReminder,/already received/)
+      assert.doesNotMatch(body.query,/initial-missing-path|correction-missing-path|argument-retry-missing-path/)
+      const [block]=toolBlock(body,'read',args)
+      return answer(commentary+'\n'+block.content.detail.delta)
+    },
+    body=>{
+      assert.equal(body.taskId,f.executions()[3].taskId)
+      assert.deepEqual(body.toolUseResults,[])
+      assert.match(body.query,/ACTUAL_READ_RESULT/)
+      return answer('读取完成。')
+    },
   ])
-  const result=await message(await f.request(undefined,{stream:true}),true)
-  assert.equal(result.content,'Checking the fixture.')
+  const extra={tools:[read],stream}
+  const result=await message(await f.request(messages,extra),stream)
+  assert.equal(result.content,commentary)
   assert.equal(result.tool_calls.length,1)
+  assert.equal(result.tool_calls[0].function.name,'read')
+  assert.deepEqual(JSON.parse(result.tool_calls[0].function.arguments),args)
   const executions=f.executions()
   assert.equal(executions.length,4)
-  assert.ok(executions.every(body=>body.taskId===executions[0].taskId))
-  assert.deepEqual(executions[3].toolUseResults.map(result=>result.id),['last-missing'])
+  assert.ok(executions.slice(0,3).every(body=>body.taskId===executions[0].taskId))
+  assert.notEqual(executions[3].taskId,executions[0].taskId)
+  messages.push(result,{role:'tool',tool_call_id:result.tool_calls[0].id,content:'ACTUAL_READ_RESULT'})
+  assert.equal((await message(await f.request(messages,extra),stream)).content,'读取完成。')
 })
 
 for (const stream of [false,true]) test(`correction can recover a missing command after two other native validation errors (stream=${stream})`,async()=>{
