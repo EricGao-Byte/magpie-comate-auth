@@ -228,6 +228,65 @@ test('four missing native commands exhaust recovery before dispatch',async()=>{
   assert.deepEqual(f.executions()[3].toolUseResults,[])
 })
 
+const connectTimeout = (runtime = 'bun') => runtime === 'node'
+  ? new TypeError('fetch failed',{cause:Object.assign(new Error('Connect Timeout Error'),{code:'UND_ERR_CONNECT_TIMEOUT'})})
+  : Object.assign(new TypeError('ETIMEDOUT: Unable to connect. Is the computer able to access the url?'),{code:'ETIMEDOUT'})
+
+const connectionFailures=[
+  ['Bun connect timeout',()=>connectTimeout(),true],
+  ['Node connect timeout',()=>connectTimeout('node'),false],
+  ['Bun connection refused',()=>Object.assign(new TypeError('ECONNREFUSED: Unable to connect. Is the computer able to access the url?'),{code:'ECONNREFUSED'}),true],
+]
+
+for (const [label,connectionError,stream] of connectionFailures) test(`a confirmed ${label} on correction reopens the same task once`,async()=>{
+  const args={command:'printf recovered_transport_fixture'}
+  const f=await fixture([
+    ()=>[call('bash',{},'missing-command'),done],
+    ()=>{throw connectionError()},
+    body=>toolBlock(body,'bash',args),
+  ])
+  const msg=await message(await f.request(undefined,{stream}),stream)
+  assert.equal(msg.tool_calls.length,1)
+  assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments),args)
+  const [initial,firstAttempt,reopened]=f.executions()
+  assert.equal(f.executions().length,3)
+  assert.equal(reopened.taskId,initial.taskId)
+  assert.equal(reopened.conversationId,initial.conversationId)
+  assert.deepEqual(reopened,firstAttempt)
+  assert.deepEqual(reopened.contexts,[])
+  assert.deepEqual(reopened.toolUseResults.map(({id,success})=>[id,success]),[['missing-command',false]])
+})
+
+test('a persistent correction connection timeout reports the phase and stops after one retry',async()=>{
+  const f=await fixture([
+    ()=>[call('bash',{},'missing-command'),done],
+    ()=>{throw connectTimeout()},
+    ()=>{throw connectTimeout()},
+    ()=>answer('Next question succeeds after a network failure.'),
+  ])
+  const response=await f.request(undefined,{stream:false})
+  assert.equal(response.status,502)
+  const {error}=await response.json()
+  const [description,diagnostics]=error.message.split(' [comate_diagnostics=')
+  assert.match(description,/connect.*correction/i)
+  const info=JSON.parse(diagnostics.slice(0,-1))
+  assert.equal(info.execute_attempts,3)
+  assert.equal(info.turns.length,1)
+  assert.deepEqual(info.correction_transport,{failure:'connect_timeout',retries:1})
+  assert.equal(f.executions().length,3)
+  const next=await message(await f.request([{role:'user',content:'Next question'}],{stream:false}),false)
+  assert.equal(next.content,'Next question succeeds after a network failure.')
+})
+
+test('a correction timeout with unknown delivery status does not replay the request',async()=>{
+  const f=await fixture([
+    ()=>[call('bash',{},'missing-command'),done],
+    ()=>{throw new TypeError('fetch failed',{cause:Object.assign(new Error('Headers Timeout Error'),{code:'UND_ERR_HEADERS_TIMEOUT'})})},
+  ])
+  await failure(await f.request(undefined,{stream:false}),false,/fetch failed/)
+  assert.equal(f.executions().length,2)
+})
+
 for (const stream of [false,true]) test(`repeated native command omissions restart once and keep the client continuation (stream=${stream})`,async()=>{
   const previousArgs={path:'scratch/previous.txt'}
   const args={command:'printf fresh_recovery'}

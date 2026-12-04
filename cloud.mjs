@@ -1,6 +1,7 @@
 // Cloud wire protocol informed by Liu-LingYu's MIT magpie-comate-auth 0.2.13.
 // Only the calling client executes local tools. No desktop-service fallback.
 import { randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import * as discovery from "./discovery.mjs"
 import { buildQuery, COMATE_QUOTA_ERROR, events, MAX_TOOL_TEXT_CHARS, INVALID_TOOL_MARKER, parseToolCalls, ToolTextParser } from "./protocol.mjs"
 import { normalizeMessages, imagesFrom } from "./images.mjs"
@@ -19,8 +20,22 @@ const MAX_SESSIONS = 64
 // terminal event so the model does not also have to emit a closing marker.
 const MAX_FORMAT_REGENERATIONS = 1
 const DEFAULT_EXECUTE_LIMIT = 3
+const CORRECTION_CONNECT_RETRY_DELAY_MS = 250
 const SMALL_NEXT_CALL = "Choose the smallest complete next call and return its entire JSON object before stopping. Prefer a small incremental operation supported by the offered schema instead of a large inline file body or batch. Never omit required arguments, invent append flags, or execute/split operations yourself."
 const REQUIRED_TOOL_BLOCK_MISSING = "the model did not return the required tool call block"
+
+function correctionConnectionFailure(error) {
+  // Node fetch wraps Undici failures in cause. Bun reports the socket code and
+  // a connection-specific message directly, without a syscall field.
+  const failure = error?.cause ?? error
+  if (failure?.code === "UND_ERR_CONNECT_TIMEOUT") return "connect_timeout"
+  const code = failure?.code
+  if (code !== "ETIMEDOUT" && code !== "ECONNREFUSED") return null
+  const failedToConnect = failure.syscall === "connect" || (!failure.syscall &&
+    /^(?:ETIMEDOUT: |ECONNREFUSED: )?Unable to connect\./.test(str(failure.message)))
+  if (!failedToConnect) return null
+  return code === "ETIMEDOUT" ? "connect_timeout" : "connection_refused"
+}
 
 export function enterpriseOrigin(value) {
   try {
@@ -696,7 +711,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 break
               }
               const hasAnswer = correction ? Boolean(correctionText.trim()) : hasText
-              if (!hasAnswer && !completed.length && lastArgumentAttempt && !terminalJson && correction + 1 < executeLimit) {
+              if (!hasAnswer && !completed.length && lastArgumentAttempt && !terminalJson && diagnostics.execute_attempts < executeLimit) {
                 // The preceding native attempts were rejected. A terminal reasoning-only
                 // reply carries no call or result to send back with the final correction.
                 nextTerminalJson = true
@@ -753,7 +768,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                   ? invalidMarker || parsed.invalid === "the model returned an incomplete tool call block"
                   : retryableCorrectionFormat(parsed.invalid)
                 const canRegenerateFormat = retryableFormat
-                  && !batch.length && correction + 1 < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS
+                  && !batch.length && diagnostics.execute_attempts < executeLimit && formatRegenerations < MAX_FORMAT_REGENERATIONS
                   && !missingBlockRecovery
                 if (canRegenerateFormat) {
                   // Only a terminal ANSWER with no pending native calls is
@@ -792,7 +807,7 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
                 }
                 if (parsed.invalid) {
                   const canReturnSafeAutoProse = !initialText && spec.choice === "auto" && !completed.length && !batch.length && parsed.safeContent
-                    && (formatRegenerations >= MAX_FORMAT_REGENERATIONS || correction + 1 >= executeLimit)
+                    && (formatRegenerations >= MAX_FORMAT_REGENERATIONS || diagnostics.execute_attempts >= executeLimit)
                   if (canReturnSafeAutoProse) {
                     const prefix = restarted && emittedAnswerText ? "\n\n" : ""
                     yield frame({ kind: "text-delta", delta: prefix + parsed.safeContent })
@@ -834,13 +849,35 @@ function cloudBody(body, spec, nativeCalls, controller, signal, idle, usage, cor
           }
         }
         if (!results) throw new Error("Comate stream ended before its completion event")
-        if (correction + 1 >= executeLimit) throw new Error("Comate correction execute budget exhausted")
-        diagnostics.execute_attempts++
+        if (diagnostics.execute_attempts >= executeLimit) throw new Error("Comate correction execute budget exhausted")
         terminalJson = nextTerminalJson
         if (restart) {
           restarted = true
+          diagnostics.execute_attempts++
           body = await restartCorrection(format, emittedAnswerText)
-        } else body = await correctContract(results, format, formatFeedback, preferText)
+          continue
+        }
+        for (;;) {
+          diagnostics.execute_attempts++
+          try {
+            body = await correctContract(results, format, formatFeedback, preferText)
+            break
+          } catch (error) {
+            signal.throwIfAborted()
+            const failure = correctionConnectionFailure(error)
+            if (!failure) throw error
+            const transport = diagnostics.correction_transport ??= {failure, retries:0}
+            transport.failure = failure
+            if (transport.retries || diagnostics.execute_attempts >= executeLimit) {
+              const reason = failure === "connect_timeout" ? "connection timed out" : "connection refused"
+              throw new Error(`Comate could not connect during tool correction (${reason})`)
+            }
+            // Retry only before an HTTP connection was established. This request
+            // contains validation feedback, never a real client tool result.
+            await delay(CORRECTION_CONNECT_RETRY_DELAY_MS, undefined, { signal })
+            transport.retries++
+          }
+        }
       }
     } catch (error) {
       const last = diagnostics.turns.at(-1)
