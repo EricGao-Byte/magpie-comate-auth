@@ -295,6 +295,8 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
       if (!terminal && !failed) failed = "Comate stream ended before a terminal task event."
       if (failed) {
         if (!terminal) await task.cancel()
+        // Some clients stop reading at the first error and never pull DONE.
+        task.cleanup()
         yield apiErrorChunk(failed, license, failureCode)
         yield chunks.done
         return
@@ -302,13 +304,14 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
 
       const final = parser.finish()
       if (final.invalid) {
+        task.cleanup()
         yield apiErrorChunk(`Comate did not produce a valid requested tool call: ${final.invalid}`, license)
         yield chunks.done
         return
       }
-      if (final.text) yield chunks.encode({ content: final.text })
       const calls = toolCallIds(final.calls, uuid)
       task.succeed?.(calls)
+      if (final.text) yield chunks.encode({ content: final.text })
       if (final.calls.length) {
         for (const [index, item] of calls.entries()) {
           yield chunks.encode({ tool_calls: [{ index, id: item.id, type: item.type, function: { name: item.function.name, arguments: "" } }] })
@@ -323,6 +326,7 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
     } catch (error) {
       if (task.cancelled) return
       if (!task.controller.signal.aborted) await task.cancel()
+      task.cleanup()
       yield apiErrorChunk(`Comate reply could not be read: ${error?.message ?? error}`, license)
       yield chunks.done
     } finally {

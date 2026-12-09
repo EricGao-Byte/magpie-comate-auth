@@ -2,7 +2,13 @@ import { createHash } from "node:crypto"
 
 export const SESSION_HEADER = "x-magpie-comate-session"
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
-export const sessionKey = (license, model, session) => session ? digest([license, model, session]) : ""
+export function sessionKey(scope, model, session, messages) {
+  if (!session) return ""
+  // Some callers reuse the same session header for separate conversations.
+  // The first user turn stays stable across normal transcript continuations.
+  const firstUser = messages.find(message => message?.role === "user")
+  return digest([scope, model, session, firstUser?.content ?? null])
+}
 export const historyHash = messages => digest(messages)
 export const catalogHash = chat => digest([chat.tools ?? [], chat.tool_choice ?? "auto", chat.parallel_tool_calls !== false])
 

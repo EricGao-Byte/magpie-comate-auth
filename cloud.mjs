@@ -396,7 +396,7 @@ export function cloudHooks(hooks, options = {}, shared) {
         const model = aliases.get(a.scope)?.get(want) ?? want
         if (!model) return failure(400, "The request names no model")
         const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : {}))
-        key = sessionKey(a.scope, model, (headers.get(SESSION_HEADER) ?? "").slice(0, 128))
+        key = sessionKey(a.scope, model, (headers.get(SESSION_HEADER) ?? "").slice(0, 128), chat.messages)
         if (key && busy.has(key)) return failure(409, "This Comate session already has an active request", a.license)
         if (busy.size >= MAX_SESSIONS) return failure(429, "Too many concurrent Comate sessions", a.license)
         if (key) { lease = Symbol("comate-session-request"); busy.set(key, lease); acquired = true }

@@ -189,7 +189,7 @@ test("a silent stream still fails on idle deadline and releases the session", as
 test("concurrent requests for the same session return 409 until cancel; different sessions remain independent", async () => {
   const f = await fixture(() => new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }))
   const first = await f.request([user("active")], { stream: true })
-  assert.equal((await f.request([user("collision")])).status, 409)
+  assert.equal((await f.request([user("active")])).status, 409)
   const independent = await f.request([user("other")], { stream: true }, "other")
   assert.equal(independent.status, 200)
   await first.body.cancel()
@@ -197,6 +197,52 @@ test("concurrent requests for the same session return 409 until cancel; differen
   const resumed = await f.request([user("retry")], { stream: true })
   assert.equal(resumed.status, 200)
   await resumed.body.cancel()
+})
+
+test("different conversation histories may reuse a client session header without sharing a cloud task", async () => {
+  let first = true
+  const f = await fixture(() => {
+    if (!first) return answer("independent reply")
+    first = false
+    return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } })
+  })
+  const initial = [user("original conversation")]
+  const pending = await f.request(initial, { stream: true })
+  assert.equal(pending.status, 200)
+  try {
+    const branch = [user("new conversation using a reused session header")]
+    const reply = await message(await f.request(branch))
+    await message(await f.request([...branch, reply, user("continue new conversation")]))
+    const [original, second, followup] = f.executions().map(call => call.body)
+    assert.notEqual(second.taskId, original.taskId)
+    assert.equal(followup.taskId, second.taskId)
+    assert.equal((await f.request(initial)).status, 409)
+    assert.equal(f.executions().length, 3)
+  } finally {
+    await pending.body.cancel()
+  }
+})
+
+test("reading a terminal stream error releases the same conversation before the client reads DONE", async () => {
+  let step = 0
+  const f = await fixture(() => step++ === 0 ? [{ content: { type: "EXCEPTION" } }] : answer("same conversation recovered"))
+  const messages = [user("retry this conversation")]
+  const first = await f.request(messages, { stream: true })
+  assert.equal(first.status, 200)
+  const reader = first.body.getReader()
+  try {
+    const decoder = new TextDecoder()
+    let output = ""
+    while (!output.includes('"error"')) {
+      const item = await reader.read()
+      assert.equal(item.done, false)
+      output += decoder.decode(item.value)
+    }
+    assert.doesNotMatch(output, /data: \[DONE\]/)
+    assert.equal((await message(await f.request(messages))).content, "same conversation recovered")
+  } finally {
+    await reader.cancel()
+  }
 })
 
 test("upload failure never submits an execute or contacts a desktop service", async () => {
