@@ -4,10 +4,13 @@ export const SESSION_HEADER = "x-magpie-comate-session"
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 export function sessionKey(scope, model, session, messages) {
   if (!session) return ""
-  // Some callers reuse the same session header for separate conversations.
-  // The first user turn stays stable across normal transcript continuations.
-  const firstUser = messages.find(message => message?.role === "user")
-  return digest([scope, model, session, firstUser?.content ?? null])
+  // Harness can prepend a shared permission notice as the first user
+  // message. Magpie may derive the session ID from that same notice.
+  // Keep the whole opening input stable across tool and user follow-ups.
+  const firstUser = messages.findIndex(message => message?.role === "user")
+  const firstReply = messages.findIndex((message, i) => i > firstUser && message?.role === "assistant")
+  const opening = firstReply < 0 ? messages : messages.slice(0, firstReply)
+  return digest([scope, model, session, opening])
 }
 export const historyHash = messages => digest(messages)
 export const catalogHash = chat => digest([chat.tools ?? [], chat.tool_choice ?? "auto", chat.parallel_tool_calls !== false])
