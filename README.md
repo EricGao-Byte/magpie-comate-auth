@@ -1,6 +1,6 @@
 # Magpie Comate Auth — independent plugin
 
-当前工作树的本地候选版本为 `0.5.34`。公开下载请使用 GitHub Releases 中的正式版本。使用 Comate License 连接公共服务或企业专用地址。
+当前版本为 `0.5.34`。公开下载请使用 GitHub Releases 中的正式版本。使用 Comate License 连接公共服务或企业专用地址。
 不调用 Comate 本地服务的会话、工具执行或取消接口；云端不可用时直接报错。
 本插件独立维护，通过 Magpie 的非官方插件发现机制分发，未获官方市场审核批准。
 仓库是公开的非 fork 项目，并带有 `magpie-plugin` GitHub topic。无需 npm 发布。
@@ -12,10 +12,10 @@
 
 ### 方式一：直接安装公开插件（推荐）
 
-从 [GitHub Releases](https://github.com/PengJunchen/magpie-comate-auth/releases) 选择版本，再用 Magpie 安装该标签。以下以 `v0.5.28` 为例：
+从 [GitHub Releases](https://github.com/PengJunchen/magpie-comate-auth/releases) 选择版本，再用 Magpie 安装该标签。以下以 `v0.5.34` 为例：
 
 ```sh
-magpie plugin add 'github:PengJunchen/magpie-comate-auth#v0.5.28'
+magpie plugin add 'github:PengJunchen/magpie-comate-auth#v0.5.34'
 magpie plugin login comate
 ```
 
@@ -103,7 +103,7 @@ magpie plugin list
 magpie plugin use github:PengJunchen/magpie-comate-auth comate
 ```
 
-`0.5.29` 的企业 License 入口名为 **Comate License — Enterprise**。`0.5.28` 需先选择 **Comate License**，再选择 **Enterprise private endpoint**。从 GitHub 安装时可指定 Release 标签，省略标签可能安装默认分支的旧版本。
+`0.5.29` 的企业 License 入口名为 **Comate License — Enterprise**。`0.5.28` 需先选择 **Comate License**，再选择 **Enterprise private endpoint**。从 GitHub 安装时可指定 Release 标签，省略标签会跟随默认分支。
 
 宿主会保存凭据。此前从 Comate 桌面导入的账号仍按原方式读取本机 Comate 设置，macOS 默认位置为
 `~/Library/Application Support/Comate/User/settings.json`，可用绝对路径 `COMATE_SETTINGS_PATH` 覆盖。
@@ -201,9 +201,9 @@ shell 路径需要客户端环境中可用的 ripgrep；插件不会在后台安
 未知选项和没有可用表达能力的请求仍明确报错，不把文件列表、计数和内容三种语义混为一谈。
 这里的 Codex/Claude Code 格式已通过兼容性测试；真实应用的完整联调范围以 VALIDATION.md 为准。
 
-### 当前候选的工具调用兼容
+### 工具调用兼容
 
-本地候选按客户端 schema 和本次工具选择校验参数。支持 JSON 对象字符串及无歧义的 `arguments`、`input`、`params` 包装。缺少必填参数时由模型纠正。
+插件按客户端 schema 和本次工具选择校验参数。支持 JSON 对象字符串及无歧义的 `arguments`、`input`、`params` 包装。缺少必填参数时由模型纠正。
 
 - **未标记的结构化调用：** 显式纠正轮只接受整条响应是完整 JSON 数组或 OpenAI `tool_calls` envelope；强制 `required` 或命名 `tool_choice` 的首轮缺少文本标记块时，也先尝试同样的完整 envelope。若首轮只有普通文本且没有已通过客户端 schema 校验的原生调用，插件在同一云端任务内只请求一次文本格式纠正，不重放用户输入、上下文、图片或工具结果；第二次仍无有效调用则失败。若首轮已有已校验的原生调用，随附普通文本会被丢弃，调用按原 schema 返回。完整 envelope 可整体置于一层 Markdown 围栏中；正文里的 JSON 示例不会作为调用派发。
 - **Nonce 标记调用：** 纠正轮中的标记块须匹配当前请求的 nonce。`auto` 模式允许完整、精确匹配的标准开始/结束标记对之前有普通说明。
