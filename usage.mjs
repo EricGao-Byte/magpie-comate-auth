@@ -41,27 +41,51 @@ export function createUsageMeter(messages, tools, instructions, images = new Map
     reasoning(value) { reasoningUnits += units(value) },
     tool(call) { textUnits += units(JSON.stringify({ name: call.name, arguments: call.input })) },
     // One client request can run several executes (initial, contract
-    // correction, format regeneration), and Comate reports each one, so the
-    // counts accumulate.
+    // correction, format regeneration), and Comate reports TOKEN_USAGE for each
+    // one. Report the latest execute's prompt/cached counts as the context
+    // snapshot so downstream clients (e.g. Claude Code) do not see doubled
+    // context sizes and trigger premature compaction; keep the cumulative
+    // billed totals in comate_usage when multiple executes occurred.
     upstream(raw) {
       if (!raw || typeof raw !== "object") return
       const input = count(raw.inputTokens), cached = count(raw.cachedInputTokens), output = count(raw.outputTokens)
       if (input === null && cached === null && output === null) return
-      const prior = reported ?? { input: 0, cached: 0, output: 0 }
-      reported = { input: prior.input + (input ?? 0), cached: prior.cached + (cached ?? 0), output: prior.output + (output ?? 0) }
+      const nextInput = input ?? 0, nextCached = cached ?? 0, nextOutput = output ?? 0
+      const prior = reported ?? { executes: 0, billedInput: 0, billedCached: 0, billedOutput: 0, lastInput: 0, lastCached: 0, lastOutput: 0 }
+      reported = {
+        executes: prior.executes + 1,
+        billedInput: prior.billedInput + nextInput,
+        billedCached: prior.billedCached + nextCached,
+        billedOutput: prior.billedOutput + nextOutput,
+        lastInput: nextInput,
+        lastCached: nextCached,
+        lastOutput: nextOutput,
+      }
     },
     source() { return reported ? "upstream" : "estimated" },
     value() {
       if (reported) {
         // inputTokens is the uncached part and cachedInputTokens the cached
         // one; OpenAI's prompt_tokens counts the whole prompt.
-        const prompt = reported.input + reported.cached
+        const prompt = reported.lastInput + reported.lastCached
+        const completion = reported.billedOutput
+        const billedPrompt = reported.billedInput + reported.billedCached
         return {
           prompt_tokens: prompt,
-          completion_tokens: reported.output,
-          total_tokens: prompt + reported.output,
-          prompt_tokens_details: { cached_tokens: reported.cached, cache_write_tokens: 0 },
-          comate_usage: { source: "upstream", scope: UPSTREAM_SCOPE, cached_tokens: reported.cached },
+          completion_tokens: completion,
+          total_tokens: prompt + completion,
+          prompt_tokens_details: { cached_tokens: reported.lastCached, cache_write_tokens: 0 },
+          comate_usage: {
+            source: "upstream",
+            scope: UPSTREAM_SCOPE,
+            cached_tokens: reported.lastCached,
+            ...(reported.executes > 1 ? {
+              executes: reported.executes,
+              billed_prompt_tokens: billedPrompt,
+              billed_cached_tokens: reported.billedCached,
+              billed_completion_tokens: reported.billedOutput,
+            } : {}),
+          },
         }
       }
       const reasoning = Math.ceil(reasoningUnits / 4)

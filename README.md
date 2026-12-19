@@ -1,6 +1,6 @@
 # Magpie Comate Auth — independent plugin
 
-当前版本为 `0.5.34`（基于上游 `v0.5.34` 合并并保留 `TOKEN_USAGE` 读取与网页 Cookie 积分查询）。使用 Comate License 连接公共服务或企业专用地址。
+当前版本为 `0.5.35`（基于上游 `v0.5.34` 合并，保留 `TOKEN_USAGE` 末轮上下文快照与网页 Cookie 积分查询，并去重工具契约重复注入）。使用 Comate License 连接公共服务或企业专用地址。
 不调用 Comate 本地服务的会话、工具执行或取消接口；云端不可用时直接报错。
 本插件独立维护，通过 Magpie 的非官方插件发现机制分发，未获官方市场审核批准。
 仓库是公开的非 fork 项目，并带有 `magpie-plugin` GitHub topic。无需 npm 发布。

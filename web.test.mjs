@@ -208,7 +208,7 @@ test('the usage hook reads the account signed in by cookie, and names it', async
     '/api/user/agent/addon/detail': ADDON,
     '/api/user/agent/gift/detail': GIFT,
   })
-  const hooks = await ComateAuthPlugin({}, { fetchImpl })
+  const hooks = await ComateAuthPlugin({}, { fetchImpl, now: NOW })
   const usage = await hooks.auth.usage(async () => ({
     type: 'api',
     key: LIC,

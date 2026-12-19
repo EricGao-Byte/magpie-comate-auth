@@ -275,6 +275,17 @@ function nativeInstructions(spec, textCorrection = false) {
   const format = textCorrection ? "For this correction, use the client text-call format below and return a complete block; never simulate results." : "Use structured native function requests, not textual tool markers or simulated results."
   return `You are serving a remote client. Interpret the JSON-lines transcript by its roles and answer its latest turn. ${format} The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. ${functionNamesRule} Never use provider-side TOOL execution. Do not invent functions, undeclared fields or capabilities. ${capabilityRule} ${choice} ${spec.parallel ? "" : "Call at most one function."}${todo}\nClient tool contract (JSON): ${JSON.stringify(contract)}`
 }
+
+// Continuation turns reuse the upstream task whose history already holds the
+// full client tool contract from the first turn. Re-sending the whole schema
+// JSON in systemReminder on every user turn bloats context by ~10k+ tokens per
+// turn; keep a compact reminder here and reserve the full contract for turn 1
+// and correction retries.
+function continuationReminder(spec) {
+  const choice = spec.choice === "required" ? "You must return at least one offered function call." : spec.choice === "named" ? `You must call only ${JSON.stringify(spec.requiredName)}.` : spec.choice === "none" ? "Do not call any function." : "Call an offered function when needed."
+  const names = clientToolContract(spec).functions.map(tool => tool.name)
+  return `Continue serving the remote client using the client tool contract already provided in this conversation. Use structured native function requests, not textual tool markers or simulated results. The client alone executes tools after validation; wait for its actual results. Available client function names: ${JSON.stringify(names)}. Never use provider-side TOOL execution. ${choice} ${spec.parallel ? "" : "Call at most one function."}`
+}
 const textContent = content => typeof content === "string" ? content : Array.isArray(content) ? content.map(part => str(part?.text)).join("") : str(content?.text)
 
 function plainCommentary(value) {
@@ -420,7 +431,9 @@ export function cloudHooks(hooks, options = {}, shared) {
         // only a delta. Never count the image's base64 transport as text.
         const usage = createUsageMeter(normalized.messages, request.toolSpec.tools, instructions, normalized.images)
         const transcript = () => "\n\nConversation transcript:\n" + normalized.messages.map(message => JSON.stringify(message)).join("\n")
-        const query = previous ? newMessages.map(message => JSON.stringify(message)).join("\n") : instructions + transcript()
+        // Send the full client tool contract once (in systemReminder on turn 1)
+        // instead of duplicating it in both query and systemReminder.
+        const query = previous ? newMessages.map(message => JSON.stringify(message)).join("\n") : "Follow the client tool contract in systemReminder." + transcript()
         if (!query && !native.results.length) throw new Error("The continuation contains no new input or tool results")
         const requestImages = imagesFrom(normalized.images, from, native.indices)
         const outer = init.signal ?? (input instanceof Request ? input.signal : undefined)
@@ -450,7 +463,7 @@ export function cloudHooks(hooks, options = {}, shared) {
           uploadBaseInfo: { os: process.platform === "win32" ? "windows" : process.platform, ideType: "zulucli", ideName: "zulucli", ideVersion: VERSION, extName: "zulucli", extVersion: VERSION, license: a.license, username: a.who ?? "", pluginVersion: VERSION, triggerSource: "API" },
           sysInfo: {}, skillInfos: [], hasMcp: false, isUserQuery: !native.results.length || newMessages.some(message => message.role === "user"), isMockQuery: false, localIndex: 0,
           contexts, toolUseResults: native.results, subAgents: [], subAgentsChanged: false,
-          systemReminder: instructions,
+          systemReminder: previous ? continuationReminder(request.toolSpec) : instructions,
           extendUserQueryInfo: { commands: [], skills: [], subagents: [], rules: [] }, extend: { isMultiWorkspace: false, useWorkflow: false }, sendMode: "normal", isFirstQuery: !previous, enableMemory: false,
         }
         const response = await post(API + "/execute", executeInput, a, signal, true)
@@ -475,7 +488,7 @@ export function cloudHooks(hooks, options = {}, shared) {
             (emittedAnswerText ? " The client already received introductory assistant text. Continue directly with the next complete tool call, or with new information if no tool call is possible." : "")
           const fresh = await startTask()
           const response = await post(API + "/execute", {
-            ...executeInput, ...fresh, query: systemReminder + transcript(), systemReminder,
+            ...executeInput, ...fresh, query: "Follow the client tool contract in systemReminder." + transcript(), systemReminder,
             tools: [], contexts: [], toolUseResults: [], isFirstQuery: true, isUserQuery: true,
           }, a, signal, true)
           target = fresh
@@ -542,7 +555,7 @@ export function cloudHooks(hooks, options = {}, shared) {
     if (!discovery.isComate(auth)) return {}
     const cookie = cookieIn(auth)
     if (!cookie) return { windows: [], error: "Comate reports its allowance only on comate.baidu.com: add its web cookie method to see it here." }
-    const quota = await quotaOf(cookie, { fetchImpl, signal: call?.signal })
+    const quota = await quotaOf(cookie, { fetchImpl, signal: call?.signal, ...(options.now !== undefined ? { now: options.now } : {}) })
     const user = str(auth?.metadata?.username)
     return user ? { ...quota, user } : quota
   }

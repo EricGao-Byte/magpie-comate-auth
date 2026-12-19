@@ -111,17 +111,48 @@ const reported = {
   comate_usage: { source: 'upstream', scope: 'comate-cloud', cached_tokens: 13312 },
 }
 
-test('upstream token usage is preferred over the estimate and accumulated across executes', () => {
+test('upstream token usage reports latest execute context snapshot while keeping cumulative billed totals', () => {
   const meter = createUsageMeter(messages, tools, 'instructions')
   meter.upstream(upstream)
-  meter.upstream({ inputTokens: '10', cachedInputTokens: 5, outputTokens: 3 })
+  meter.upstream({ inputTokens: '420', cachedInputTokens: 13440, outputTokens: 3 })
   assert.deepEqual(meter.value(), {
-    prompt_tokens: 13379,
+    prompt_tokens: 13860,
     completion_tokens: 5,
-    total_tokens: 13384,
-    prompt_tokens_details: { cached_tokens: 13317, cache_write_tokens: 0 },
-    comate_usage: { source: 'upstream', scope: 'comate-cloud', cached_tokens: 13317 },
+    total_tokens: 13865,
+    prompt_tokens_details: { cached_tokens: 13440, cache_write_tokens: 0 },
+    comate_usage: {
+      source: 'upstream',
+      scope: 'comate-cloud',
+      cached_tokens: 13440,
+      executes: 2,
+      billed_prompt_tokens: 27224,
+      billed_cached_tokens: 26752,
+      billed_completion_tokens: 5,
+    },
   })
+})
+
+test('first turn sends full client tool contract once in systemReminder and continuation turns use compact reminder', async () => {
+  const x = await setup((body, round) => round === 1
+    ? [answer({ delta: 'Turn 1', end: true }), tokenUsage(upstream)]
+    : [answer({ delta: 'Turn 2', end: true }), tokenUsage({ inputTokens: 120, cachedInputTokens: 13440, outputTokens: 4 })])
+  const first = await (await x.request({ messages: [{ role: 'user', content: 'Hello' }], tools })).json()
+  assert.equal(first.choices[0].message.content, 'Turn 1')
+  assert.match(x.payloads[0].systemReminder, /Client tool contract \(JSON\):/)
+  assert.doesNotMatch(x.payloads[0].query, /Client tool contract \(JSON\):/)
+
+  const second = await (await x.request({
+    messages: [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Turn 1' },
+      { role: 'user', content: 'Follow up' },
+    ],
+    tools,
+  })).json()
+  assert.equal(second.choices[0].message.content, 'Turn 2')
+  assert.equal(x.payloads[1].isFirstQuery, false)
+  assert.doesNotMatch(x.payloads[1].systemReminder, /Client tool contract \(JSON\):/)
+  assert.match(x.payloads[1].systemReminder, /"echo"/)
 })
 
 test('TOKEN_USAGE after the terminal ANSWER is metered in both modes', async () => {
