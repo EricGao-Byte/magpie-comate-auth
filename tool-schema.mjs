@@ -11,7 +11,57 @@ export class ToolArgumentError extends Error {
     this.name = "ToolArgumentError"
   }
 }
+export class MissingToolArgumentError extends ToolArgumentError {}
 const fail = (path, message) => { throw new ToolArgumentError(`Tool arguments ${path}: ${message}`) }
+
+const ARGUMENT_CARRIERS = new Set(["arguments", "input", "params"])
+const jsonObject = value => {
+  if (typeof value !== "string" || value.length > 256 * 1024) return null
+  try {
+    const parsed = JSON.parse(value)
+    return object(parsed) ? parsed : null
+  } catch { return null }
+}
+
+// Project vendor arguments to the client's contract. Keep the original
+// native call intact so its tool result can be correlated on continuation.
+export function clientArguments(input, schema) {
+  const types = Array.isArray(schema?.type) ? schema.type : [schema?.type]
+  const objectInput = (types.includes("object") || schema?.properties) && !types.includes("string")
+  if (typeof input === "string" && objectInput) {
+    input = jsonObject(input) ?? input
+  }
+  const status = "current_parameter_status"
+  if (!object(input)) return input
+  const declaredProperties = schema?.properties ?? {}
+  const projectStatus = value => Object.hasOwn(value, status) && !Object.hasOwn(declaredProperties, status)
+    ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== status))
+    : value
+  let projected = projectStatus(input)
+
+  // Some native transports wrap arguments in one explicit carrier property.
+  // Unwrap only when the simple client schema rejects the envelope and the
+  // nested object fully validates. Schemas with composition or pattern-based
+  // properties are left untouched because they may define the carrier name
+  // as real client data. Declared carrier-named properties and sibling fields
+  // are never discarded.
+  if (Object.keys(projected).length !== 1) return projected
+  const [key] = Object.keys(projected)
+  if (!ARGUMENT_CARRIERS.has(key) || Object.hasOwn(schema?.properties ?? {}, key)) return projected
+  if (schema?.$ref || schema?.allOf || schema?.anyOf || schema?.oneOf || schema?.patternProperties) return projected
+  const nestedValue = object(projected[key]) ? projected[key] : jsonObject(projected[key])
+  if (!nestedValue) return projected
+  const nested = projectStatus(nestedValue)
+  try {
+    normalizeArguments(projected, schema)
+    return projected
+  } catch { /* An invalid envelope may still contain the client's arguments. */ }
+  try {
+    normalizeArguments(nested, schema)
+    return nested
+  } catch { /* Keep the original shape so final validation reports the missing arguments. */ }
+  return projected
+}
 
 export function normalizeArguments(value, schema = {}) {
   function visit(input, rule, path, depth) {
@@ -48,7 +98,7 @@ export function normalizeArguments(value, schema = {}) {
       return input.map((item, index) => visit(item, rule.prefixItems?.[index] ?? rule.items, `${path}[${index}]`, depth + 1))
     }
     if (object(input)) {
-      for (const key of rule.required ?? []) if (!Object.hasOwn(input, key)) fail(path + "." + key, "required field is missing")
+      for (const key of rule.required ?? []) if (!Object.hasOwn(input, key)) throw new MissingToolArgumentError(`Tool arguments ${path}.${key}: required field is missing`)
       return Object.fromEntries(Object.entries(input).map(([key, item]) => {
         const known = rule.properties && Object.hasOwn(rule.properties, key)
         if (!known && rule.additionalProperties === false) fail(path + "." + key, "undeclared field")

@@ -2,8 +2,8 @@
 // compatible shell tool. Never execute it here or widen caller permissions.
 const quote = text => "'" + text.replaceAll("'", "'\\''") + "'"
 
-import { normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
-import { SHELL_TOOLS, RENAMED_TOOLS } from "./tool-profiles.mjs"
+import { clientArguments, normalizeArguments, ToolArgumentError, MissingToolArgumentError } from "./tool-schema.mjs"
+import { SHELL_TOOLS, RENAMED_TOOLS, validShellCommand } from "./tool-profiles.mjs"
 import { isSearchCall, searchCall } from "./tool-search.mjs"
 
 const declared = spec => spec.tools.map(tool => ({
@@ -66,6 +66,7 @@ export class ToolContractError extends Error {
   constructor(name, cause) {
     super(`Comate tool ${JSON.stringify(name)} rejected arguments: ${cause.message}`)
     this.name = "ToolContractError"
+    this.missingArgument = cause instanceof MissingToolArgumentError
   }
 }
 
@@ -131,31 +132,50 @@ export function clientToolCall(call, spec) {
 
 function adaptClientToolCall(call, spec) {
   if (!spec.enabled) throw new Error(`Comate requested a tool the client did not offer: ${call.name}`)
-  const targets = declared(spec)
-  const name = spec.byName.get(call.name)
+  const originalName = spec.byName.get(call.name)
+  const fullDirect = declared(spec).find(target => target.name === originalName)
+  if (spec.choice === "named" && fullDirect && fullDirect.name !== spec.requiredName) {
+    throw new ToolArgumentError("The call does not match tool_choice")
+  }
+  const selected = spec.choice === "named"
+    ? { ...spec, tools: spec.tools.filter(tool => spec.byName.get(tool.function.name) === spec.requiredName) }
+    : spec
+  const targets = declared(selected)
+  const name = originalName
   const direct = targets.find(target => target.name === name)
   const profile = RENAMED_TOOLS.find(profile => profile.native.includes(call.name))
   const errors = []
   if (direct) {
-    try { return finish(direct, profile && direct.schema.properties ? renameFields(call.input, profile, direct) : call.input) } catch (error) { errors.push(error) }
+    const input = clientArguments(call.input, direct.schema)
+    const shell = SHELL_TOOLS.find(tool => tool.name === name)
+    const hasShellCommand = shell && direct.schema.properties?.[shell.command]?.type === "string"
+    if (!hasShellCommand || validShellCommand(input[shell.command])) {
+      try { return finish(direct, profile && direct.schema.properties ? renameFields(input, profile, direct) : input) } catch (error) { errors.push(error) }
+    }
   }
   if (profile) {
     for (const candidate of profile.client) {
       const target = targets.find(target => target.name === candidate)
       if (!target) continue
-      try { return finish(target, renameFields(call.input, profile, target)) } catch (error) { errors.push(error) }
+      try { return finish(target, renameFields(clientArguments(call.input, target.schema), profile, target)) } catch (error) { errors.push(error) }
     }
   }
   const strategy = STRATEGIES.find(strategy => strategy.matches(call))
   if (strategy) {
-    try { return strategy.adapt(call, spec) }
+    const inputSchema = direct?.schema ?? (
+      WEB_SEARCH_NAMES.includes(call.name) || isSearchCall(call) || call.name === "list_dir" || call.name === "run_command" || SHELL_TOOLS.some(tool => tool.name === call.name)
+        ? { type: "object" }
+        : undefined
+    )
+    try { return strategy.adapt({ ...call, input: clientArguments(call.input, inputSchema) }, selected) }
     catch (error) {
       if (!(error instanceof ToolArgumentError) || !errors.every(previous => previous instanceof ToolArgumentError)) throw error
       errors.push(error)
     }
   }
   if (errors.length) {
-    const ErrorType = errors.every(error => error instanceof ToolArgumentError) ? ToolArgumentError : Error
+    const ErrorType = errors.some(error => error instanceof MissingToolArgumentError) ? MissingToolArgumentError
+      : errors.every(error => error instanceof ToolArgumentError) ? ToolArgumentError : Error
     throw new ErrorType([...new Set(errors.map(error => error.message))].join("; "))
   }
   throw new UnofferedToolError(call.name)
@@ -253,7 +273,8 @@ function commandCall(call, spec) {
   const unknown = Object.keys(call.input).filter(key => !allowed.has(key))
   if (unknown.length) throw new ToolArgumentError("Comate shell call contains unsupported options: " + unknown.join(", "))
   const commands = [call.input.command, call.input.cmd].filter(value => value !== undefined)
-  if (!commands.length || commands.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")
+  if (commands.every(value => typeof value === "string" && !value.trim())) throw new MissingToolArgumentError("Comate shell call requires a nonempty command")
+  if (!commands.every(validShellCommand) || new Set(commands).size > 1) throw new ToolArgumentError("Comate shell call requires a nonempty, unambiguous command")
   const command = commands[0]
   const directories = [call.input.cwd, call.input.workdir, call.input.working_directory, call.input.target_directory].filter(value => value !== undefined)
   if (directories.some(value => typeof value !== "string" || !value.trim() || value.includes("\0")) || new Set(directories).size > 1) throw new ToolArgumentError("Comate run_command has an invalid or ambiguous working directory")

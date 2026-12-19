@@ -106,10 +106,10 @@ for (const calls of [
   assert.equal(f.executions.length, 2)
 })
 
-for (const output of ['duplicate-id','text-native-mixed','second-text-invalid']) test(`recovery rejects an ambiguous or invalid batch (${output})`, async() => {
+for (const output of ['duplicate-id','second-text-invalid']) test(`recovery rejects an ambiguous or invalid batch (${output})`, async() => {
   const correction = body => {
     const events = corrected(body, [{name:'read', arguments:{path:'scratch.txt'}}, ...(output === 'second-text-invalid' ? [{name:'tool_search', arguments:{query:'plan', extra:true}}] : [])])
-    return output === 'text-native-mixed' ? [native('read', {path:'scratch.txt'}, 'also-native'), ...events] : events
+    return events
   }
   const f = await fixture(output === 'duplicate-id'
     ? [[native('read', {path:'scratch.txt'}, 'same'), native('todo_write', {todos:'[]'}, 'same'), end]]
@@ -119,6 +119,44 @@ for (const output of ['duplicate-id','text-native-mixed','second-text-invalid'])
   assert.ok(!raw.includes('"tool_calls"'))
   assert.ok(!raw.includes('"usage":'))
   assert.equal(f.executions.length, output === 'duplicate-id' ? 1 : 2)
+})
+
+test('an exact native and text duplicate reaches the client once and keeps the native result ID', async() => {
+  const path = 'scratch.txt'
+  const f = await fixture([
+    [native('todo_write', {todos:'[]'}, 'rejected-todo'), end],
+    body => [native('read', {path}, 'accepted-native'), ...corrected(body, [{name:'read', arguments:{path}}])],
+    [text('Synthetic result received')],
+  ])
+
+  const first = await result(await f.request(true), true)
+  assert.equal(first.tool_calls.length, 1)
+  const call = first.tool_calls[0]
+  assert.equal(call.function.name, 'read')
+  assert.deepEqual(JSON.parse(call.function.arguments), {path})
+  assert.deepEqual(f.executions[1].toolUseResults.map(item => [item.id, item.success]), [['rejected-todo', false]])
+  f.messages.push(first, {role:'tool', tool_call_id:call.id, content:'ACTUAL_DUPLICATE_RESULT'})
+  await result(await f.request(true), true)
+  assert.deepEqual(f.executions[2].toolUseResults, [{
+    id:'accepted-native', name:'read', params:{path}, success:true, message:'ACTUAL_DUPLICATE_RESULT',
+  }])
+})
+
+test('conflicting native and text calls are withheld atomically', async() => {
+  const f = await fixture([
+    [native('rejected-todo', {todos:'[]'}, 'bad'), end],
+    body => [
+      native('read', {path:'scratch/native.txt'}, 'accepted-native'),
+      ...corrected(body, [{name:'read', arguments:{path:'scratch/text.txt'}}]),
+    ],
+  ])
+
+  const raw = await (await f.request(true)).text()
+  assert.match(raw, /"error"/)
+  assert.match(raw, /Conflicting native and text tool calls/)
+  assert.ok(!raw.includes('"tool_calls"'))
+  assert.ok(!raw.includes('"usage":'))
+  assert.equal(f.executions.length, 2)
 })
 
 function incomplete(body) {
@@ -157,7 +195,8 @@ for (const stream of [false,true]) for (const mode of ['text','native']) test(`o
   const next = f.executions[3]
   if(mode==='native') assert.deepEqual(next.toolUseResults,[{id:'accepted-native',name:'read',params:{path:'scratch.txt'},success:true,message:'Synthetic actual read result'}])
   else {
-    assert.equal(next.isFirstQuery,true)
+    assert.equal(next.isFirstQuery,false)
+    assert.equal(next.taskId,initial.taskId)
     assert.deepEqual(next.toolUseResults,[])
     assert.ok(next.query.includes(call.id))
     assert.ok(next.query.includes('Synthetic actual read result'))

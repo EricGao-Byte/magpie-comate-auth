@@ -1,3 +1,26 @@
+# 0.5.34 Parallel Harness conversations — 2026-12-14
+
+DeepSeek Harness may send a shared permission notice as its first user
+message. Magpie can derive the same conversation ID from that notice for
+separate chats. In 0.5.33, two overlapping requests with that prefix and
+different questions produced HTTP 200 and 409 at the local gateway.
+
+The session key now includes a digest of the entire opening input before
+the first assistant reply. An identical opening under the same account,
+model and session ID still shares a lock. No client messages are logged
+by this change.
+
+- All 428 local tests passed with the Magpie host enabled. The regression
+  test checks distinct upstream tasks, interleaved native tool results
+  and rejection of a duplicate request while a stream is active.
+- The same gateway probe returned HTTP 200 on both concurrent requests
+  and both follow-ups. Each conversation recalled its own marker.
+- Two isolated Harness headless sessions also passed concurrent initial
+  and resumed turns. A second run injected a common permission notice
+  through a local test proxy, with title generation stubbed. All four
+  main requests shared one gateway conversation ID and returned HTTP 200.
+  Desktop UI interaction was not part of the test.
+
 # 0.5.12 Session lock lifecycle — 2026-11-10
 
 ## Reproduction

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {clientToolCall} from './tool-adapter.mjs'
 import {normalizeArguments} from './tool-schema.mjs'
-import {buildQuery} from './protocol.mjs'
+import {buildQuery,parseToolCalls} from './protocol.mjs'
 import {ComateAuthPlugin} from './index.mjs'
 const tool=(name,properties,required=Object.keys(properties))=>({type:'function',function:{name,parameters:{type:'object',properties,required,additionalProperties:false}}})
 const spec=tools=>buildQuery({messages:[{role:'user',content:'task'}],tools},'compat').toolSpec
@@ -76,6 +76,22 @@ for(const [name,properties,input,expected]of[
 })
 for(const name of ['read','Read'])test(`native read_file maps fields and numeric types for ${name}`,()=>{
  const mapped=clientToolCall({name:'read_file',input:{target_file:'/tmp/file',offset:'2',limit:'10'}},spec([tool(name,{file_path:{type:'string'},offset:{type:'number'},limit:{type:'integer'}})]));assert.deepEqual(mapped.input,{file_path:'/tmp/file',offset:2,limit:10})
+})
+test('native and text tool calls omit undeclared Comate parameter status', () => {
+ const caller = tool('read', {file_path:{type:'string'}})
+ const contract = spec([caller])
+ const status = {file_path:'complete'}
+ const args = {file_path:'/tmp/fixture',current_parameter_status:status}
+ for (const name of ['read','read_file']) {
+  assert.deepEqual(clientToolCall({name,input:args},contract).input,{file_path:'/tmp/fixture'})
+ }
+ const block = parameters => contract.startTag + JSON.stringify([{name:'read',arguments:parameters}]) + contract.endTag
+ assert.deepEqual(JSON.parse(parseToolCalls(block(args),contract).calls[0].arguments),{file_path:'/tmp/fixture'})
+ assert.throws(() => clientToolCall({name:'read',input:{...args,unexpected:true}},contract), /unexpected/)
+ assert.match(parseToolCalls(block({...args,unexpected:true}),contract).invalid,/unexpected/)
+ assert.deepEqual(args.current_parameter_status,status)
+ const declared = tool('read', {file_path:{type:'string'},current_parameter_status:{type:'object'}})
+ assert.deepEqual(clientToolCall({name:'read',input:args},spec([declared])).input,args)
 })
 for(const [native,name,properties,input,expected]of[
  ['write_file','Write',{file_path:{type:'string'},content:{type:'string'}},{path:'/tmp/f',content:'[]'},{file_path:'/tmp/f',content:'[]'}],

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { normalizeArguments } from "./tool-schema.mjs"
+import { clientArguments, normalizeArguments } from "./tool-schema.mjs"
+import { SHELL_TOOLS, validShellCommand } from "./tool-profiles.mjs"
 
 export const MAX_TOOL_CALLS = 64
 export const MAX_TOOL_TEXT_CHARS = 256 * 1024
@@ -221,7 +222,12 @@ function validateCalls(value, spec) {
     }
     const target = spec.tools.find(tool => spec.byName.get(tool.function.name) === originalName)
     try {
-      args = normalizeArguments(args, target.function.parameters ?? {})
+      const schema = target.function.parameters ?? {}
+      args = normalizeArguments(clientArguments(args, schema), schema)
+      const shell = SHELL_TOOLS.find(tool => tool.name === originalName)
+      if (shell && schema.properties?.[shell.command]?.type === "string" && !validShellCommand(args[shell.command])) {
+        return { invalid: "shell tool call requires a nonempty, NUL-free command" }
+      }
     } catch (error) {
       return { invalid: error.message }
     }
@@ -230,13 +236,263 @@ function validateCalls(value, spec) {
   return { calls, content: "" }
 }
 
-export function parseToolCalls(text, spec) {
+// The prefix is reserved on the wire, even when this request has no tools.
+const TOOL_MARKER_PREFIXES = ["<|MAGPIE_TOOL_CALLS:", "<|/MAGPIE_TOOL_CALLS:"]
+export const INVALID_TOOL_MARKER = "the model returned a tool call with an invalid request marker"
+
+const CORRECTION_MARKER_RE = /<\|(?<closing>\/)?MAGPIE_TOOL_CALLS(?<separator>\s*[:=]\s*|\s+)(?<nonce>[A-Za-z0-9_-]{1,64})\s*\|>/g
+const CORRECTION_MARKER_LIKE_RE = /<\|\s*\/?\s*MAGPIE_TOOL_CALLS\b|MAGPIE_TOOL_CALLS\s*[:=]\s*[A-Za-z0-9_-]+/i
+
+function correctionMarkers(source) {
+  return [...source.matchAll(CORRECTION_MARKER_RE)].map(match => ({
+    token: match[0],
+    index: match.index,
+    end: match.index + match[0].length,
+    closing: Boolean(match.groups.closing),
+    nonce: match.groups.nonce,
+  }))
+}
+
+function stripCorrectionFence(value) {
+  const trimmed = value.trim()
+  const fence = trimmed.match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)
+  return fence ? { source: fence[1], fenced: true } : { source: value, fenced: false }
+}
+
+// Preserve JSON string values while escaping raw control characters; remove only a
+// trailing comma after a nonempty value. Do not infer missing tokens or values.
+function parseCorrectionJson(source) {
+  if (source.length > MAX_TOOL_TEXT_CHARS) return { invalid: "tool call block is too large" }
+  let output = "", inString = false, escaped = false, mismatched = false
+  const stack = []
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index]
+    if (inString) {
+      if (escaped) {
+        output += character
+        escaped = false
+      } else if (character === "\\") {
+        output += character
+        escaped = true
+      } else if (character === '"') {
+        output += character
+        inString = false
+      } else if (character.charCodeAt(0) < 0x20) {
+        output += JSON.stringify(character).slice(1, -1)
+      } else output += character
+      continue
+    }
+
+    if (character === '"') {
+      output += character
+      inString = true
+      continue
+    }
+    if (character === "{") stack.push("}")
+    else if (character === "[") stack.push("]")
+    else if (character === "}" || character === "]") {
+      if (stack.pop() !== character) mismatched = true
+    }
+    if (character === ",") {
+      let previous = index - 1
+      while (/\s/.test(source[previous] ?? "")) previous -= 1
+      let lookahead = index + 1
+      while (/\s/.test(source[lookahead] ?? "")) lookahead += 1
+      if ((source[lookahead] === "}" || source[lookahead] === "]") && /[A-Za-z0-9\]}\"]/.test(source[previous] ?? "")) continue
+    }
+    output += character
+  }
+  try {
+    return { value: JSON.parse(output) }
+  } catch {
+    const incomplete = !mismatched && (inString || escaped || stack.length > 0 || /:\s*$/.test(output.trimEnd()))
+    return {
+      invalid: incomplete
+        ? "the model returned an incomplete tool call block"
+        : "the model returned invalid tool call JSON",
+    }
+  }
+}
+
+function correctionCall(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return { invalid: "correction envelope has an invalid tool call" }
+  if (item.role !== undefined && item.role !== "assistant") return { invalid: "correction envelope role is not assistant" }
+  if (item.type !== undefined && item.type !== "function") return { invalid: "correction envelope contains a non-function call" }
+  const fn = item.function
+  if (fn !== undefined && (!fn || typeof fn !== "object" || Array.isArray(fn))) return { invalid: "correction envelope has an invalid function" }
+  const outerName = item.name
+  const functionName = fn?.name
+  if (outerName !== undefined && functionName !== undefined && outerName !== functionName) return { invalid: "correction envelope has conflicting function names" }
+  const outerArguments = item.arguments
+  const functionArguments = fn?.arguments
+  if (outerArguments !== undefined && functionArguments !== undefined && JSON.stringify(outerArguments) !== JSON.stringify(functionArguments)) {
+    return { invalid: "correction envelope has conflicting function arguments" }
+  }
+  if (outerName === undefined && functionName === undefined && outerArguments === undefined && functionArguments === undefined) {
+    return { invalid: "correction envelope has no function name or arguments" }
+  }
+  return { call: { name: functionName ?? outerName, arguments: functionArguments ?? outerArguments } }
+}
+
+function correctionCallsFromEnvelope(value) {
+  let list, message, required = false
+  if (Array.isArray(value)) list = value
+  else if (value && typeof value === "object") {
+    message = value
+    if (Array.isArray(value.choices)) {
+      const withCalls = value.choices.filter(choice => Array.isArray(choice?.message?.tool_calls))
+      if (!withCalls.length) return null
+      if (value.choices.length !== 1 || withCalls.length !== 1) return { invalid: "correction envelope has ambiguous choices" }
+      if (withCalls[0].finish_reason !== undefined && withCalls[0].finish_reason !== "tool_calls") return { invalid: "correction envelope has a conflicting finish reason" }
+      message = withCalls[0].message
+    }
+    if (!Object.hasOwn(message, "tool_calls")) return null
+    if (value.role !== undefined && value.role !== "assistant" || message.role !== undefined && message.role !== "assistant") {
+      return { invalid: "correction envelope role is not assistant" }
+    }
+    if (message.content !== undefined && message.content !== null && message.content !== "") return { invalid: "correction envelope contains prose with tool calls" }
+    list = message.tool_calls
+    required = true
+  } else return null
+
+  if (!Array.isArray(list)) return { invalid: "correction envelope has invalid tool_calls" }
+  const callShape = item => item && typeof item === "object" && !Array.isArray(item) &&
+    (Object.hasOwn(item, "name") || Object.hasOwn(item, "arguments") || Object.hasOwn(item, "function"))
+  if (!required && !list.some(callShape)) return null
+  const calls = []
+  for (const item of list) {
+    const result = correctionCall(item)
+    if (result.invalid) return result
+    calls.push(result.call)
+  }
+  return { calls }
+}
+
+function validateCorrectionCalls(calls, spec) {
+  if (!Array.isArray(calls)) return { calls: [], content: "", invalid: "tool call block must be a non-empty array of supported size" }
+  const decoded = []
+  for (const item of calls) {
+    const name = string(item?.name ?? item?.function?.name)
+    let args = item?.arguments ?? item?.function?.arguments
+    if (typeof args === "string") {
+      const parsed = parseCorrectionJson(args)
+      if (parsed.invalid) {
+        return {
+          calls: [], content: "",
+          invalid: parsed.invalid === "the model returned an incomplete tool call block"
+            ? parsed.invalid
+            : `arguments for ${name || "(empty)"} are not valid JSON`,
+        }
+      }
+      args = parsed.value
+    }
+    decoded.push({ ...item, name, arguments: args })
+  }
+  const result = validateCalls(decoded, spec)
+  return result.invalid ? { ...result, calls: [], content: "" } : { ...result, invalid: "" }
+}
+
+function safeCorrectionText(source) {
+  const text = source.trim()
+  if (!text || /[{}\[\]`]|<\||MAGPIE_TOOL_CALLS/i.test(text)) return ""
+  return text
+}
+
+function correctionOnlyResult(value, spec, { terminalJson = false } = {}) {
+  const { source, fenced } = stripCorrectionFence(value)
+  if (!spec?.enabled) {
+    return CORRECTION_MARKER_LIKE_RE.test(value)
+      ? { calls: [], content: "", invalid: INVALID_TOOL_MARKER }
+      : { calls: [], content: value, invalid: "" }
+  }
+  const trimmed = source.trim()
+  const auto = spec.choice === "auto"
+  const requiredError = "the model did not return the required tool call block"
+  const noCall = () => auto
+    ? { calls: [], content: value, invalid: "" }
+    : { calls: [], content: "", invalid: requiredError }
+  const fail = (invalid, safeContent = "") => ({
+    calls: [], content: "", invalid,
+    ...(safeContent ? { safeContent } : {}),
+  })
+
+  // A complete standalone JSON call list or OpenAI tool_calls envelope is
+  // unambiguous only when the entire correction response is structured data.
+  if (/^[\[{]/.test(trimmed)) {
+    const parsed = parseCorrectionJson(trimmed)
+    if (!parsed.invalid) {
+      const envelope = correctionCallsFromEnvelope(parsed.value)
+      if (envelope?.invalid) return fail(envelope.invalid)
+      if (envelope?.calls) return validateCorrectionCalls(envelope.calls, spec)
+      if (!CORRECTION_MARKER_LIKE_RE.test(trimmed)) return noCall()
+    } else if (/"(?:tool_calls|name|arguments)"\s*:/.test(trimmed)) {
+      return fail(parsed.invalid)
+    }
+  }
+
+  const expectedNonce = spec.startTag.match(/^<\|MAGPIE_TOOL_CALLS:([A-Za-z0-9_-]{1,64})\|>$/)?.[1]
+  const markers = correctionMarkers(source)
+  const markerLike = CORRECTION_MARKER_LIKE_RE.test(source)
+  if (!markerLike) return noCall()
+  if (!expectedNonce) return fail(INVALID_TOOL_MARKER)
+
+  const trailingEnd = source.trimEnd().length
+  const opening = markers.find(marker => !marker.closing)
+  const closing = [...markers].reverse().find(marker => marker.end === trailingEnd && marker.closing)
+  if (opening && closing && opening.index < closing.index) {
+    if (opening.nonce !== expectedNonce || closing.nonce !== expectedNonce) return fail(INVALID_TOOL_MARKER)
+    const commentary = source.slice(0, opening.index)
+    const canonicalPair = opening.token === spec.startTag && closing.token === spec.endTag
+    if (commentary.trim() && (!auto || fenced || !canonicalPair)) return fail(INVALID_TOOL_MARKER)
+    const body = source.slice(opening.end, closing.index).trim()
+    const parsed = parseCorrectionJson(body)
+    if (parsed.invalid) return fail(parsed.invalid)
+    const validated = validateCorrectionCalls(parsed.value, spec)
+    if (validated.invalid) return validated
+    return { ...validated, content: `${commentary}${source.slice(closing.end)}`, invalid: "" }
+  }
+
+  if (opening && opening.nonce === expectedNonce && !closing) {
+    const commentary = source.slice(0, opening.index)
+    if (terminalJson) {
+      if (opening.token !== spec.startTag || commentary.trim() && (!auto || fenced)) return fail(INVALID_TOOL_MARKER)
+      const parsed = parseCorrectionJson(source.slice(opening.end, trailingEnd).trim())
+      if (parsed.invalid) return fail(parsed.invalid)
+      const validated = validateCorrectionCalls(parsed.value, spec)
+      if (validated.invalid) return validated
+      return { ...validated, content: commentary, invalid: "" }
+    }
+    return fail("the model returned an incomplete tool call block")
+  }
+
+  // An explicit foreign closer is never paired with an inferred opener. A
+  // separately classified plain sentence may still be returned as text.
+  if (!opening && markers.length === 1) {
+    const marker = markers[0]
+    if (marker.closing && marker.nonce !== expectedNonce && marker.end === trailingEnd) {
+      return fail(INVALID_TOOL_MARKER, safeCorrectionText(source.slice(0, marker.index)))
+    }
+  }
+
+  return fail(INVALID_TOOL_MARKER)
+}
+
+function toolMarkerAt(text) {
+  return text.search(/<\|\/?MAGPIE_TOOL_CALLS:/)
+}
+
+export function parseToolCalls(text, spec, { terminalJson = false, correctionOnly = false } = {}) {
   const value = string(text)
+  if (correctionOnly) return correctionOnlyResult(value, spec, { terminalJson })
+  const markerAt = toolMarkerAt(value)
+  if (markerAt >= 0 && (!spec?.enabled || !value.startsWith(spec.startTag, markerAt))) {
+    return { calls: [], content: "", invalid: INVALID_TOOL_MARKER }
+  }
   if (!spec?.enabled) return { calls: [], content: value, invalid: "" }
   const auto = spec.choice === "auto"
   const trimmed = value.trim()
   const source = auto ? value : trimmed
-  const start = auto ? source.indexOf(spec.startTag) : (trimmed.startsWith(spec.startTag) ? 0 : -1)
+  const start = auto ? markerAt : (trimmed.startsWith(spec.startTag) ? 0 : -1)
   if (start < 0) {
     return auto
       ? { calls: [], content: value, invalid: "" }
@@ -245,7 +501,8 @@ export function parseToolCalls(text, spec) {
 
   const end = source.trimEnd().length
   const endTagAt = end - spec.endTag.length
-  if (endTagAt < start + spec.startTag.length || source.slice(endTagAt, end) !== spec.endTag) {
+  const closed = endTagAt >= start + spec.startTag.length && source.slice(endTagAt, end) === spec.endTag
+  if (!closed && !terminalJson) {
     const firstEndTagAt = source.indexOf(spec.endTag, start + spec.startTag.length)
     return {
       calls: [],
@@ -257,14 +514,14 @@ export function parseToolCalls(text, spec) {
   }
 
   const bodyStart = start + spec.startTag.length
-  const body = source.slice(bodyStart, endTagAt).trim()
+  const body = source.slice(bodyStart, closed ? endTagAt : end).trim()
   if (body.length > MAX_TOOL_TEXT_CHARS) return { calls: [], content: value, invalid: "tool call block is too large" }
 
   let parsed
   try {
     parsed = JSON.parse(body)
   } catch {
-    return { calls: [], content: value, invalid: "the model returned invalid tool call JSON" }
+    return { calls: [], content: value, invalid: closed ? "the model returned invalid tool call JSON" : "the model returned an incomplete tool call block" }
   }
   const validated = validateCalls(parsed, spec)
   if (validated.invalid) return { ...validated, content: value }
@@ -279,7 +536,7 @@ export class ToolTextParser {
   constructor(spec) {
     this.spec = spec
     this.requiresTool = spec?.choice === "required" || spec?.choice === "named"
-    this.mode = spec?.enabled ? (this.requiresTool ? "required" : "search") : "text"
+    this.mode = this.requiresTool ? "required" : "search"
     this.pending = ""
     this.overflow = false
     this.limit = MAX_TOOL_TEXT_CHARS + (spec?.startTag?.length || 0) + (spec?.endTag?.length || 0)
@@ -288,7 +545,6 @@ export class ToolTextParser {
   push(value) {
     const text = string(value)
     if (!text) return []
-    if (this.mode === "text") return [{ text }]
 
     if (this.mode === "required") {
       if (this.overflow) return []
@@ -312,10 +568,10 @@ export class ToolTextParser {
       return []
     }
 
-    // Auto mode searches the whole stream for this request's exact marker. Keep only a
-    // possible marker prefix in memory so ordinary assistant text can continue to stream.
+    // Buffer any reserved marker, including stale markers split across chunks.
+    // Exact marker and schema checks happen before forwarding the candidate.
     const combined = this.pending + text
-    const markerAt = combined.indexOf(this.spec.startTag)
+    const markerAt = toolMarkerAt(combined)
     if (markerAt >= 0) {
       const output = combined.slice(0, markerAt)
       this.mode = "candidate"
@@ -326,10 +582,10 @@ export class ToolTextParser {
       return output ? [{ text: output }] : []
     }
 
-    const maxKeep = Math.min(this.spec.startTag.length - 1, combined.length)
+    const maxKeep = Math.min(TOOL_MARKER_PREFIXES[1].length - 1, combined.length)
     let keep = 0
     for (let length = maxKeep; length > 0; length -= 1) {
-      if (combined.endsWith(this.spec.startTag.slice(0, length))) {
+      if (TOOL_MARKER_PREFIXES.some(prefix => length < prefix.length && combined.endsWith(prefix.slice(0, length)))) {
         keep = length
         break
       }
@@ -347,13 +603,6 @@ export class ToolTextParser {
       const parsed = parseToolCalls(source, this.spec)
       if (parsed.invalid) return { text: "", calls: [], invalid: parsed.invalid, original: source }
       return { text: "", calls: parsed.calls || [], invalid: "", original: source }
-    }
-    if (this.mode === "text") {
-      return {
-        text: "",
-        calls: [],
-        invalid: this.spec?.choice === "required" || this.spec?.choice === "named" ? "the model did not return the required tool call block" : "",
-      }
     }
     if (this.mode === "search") {
       const output = this.pending
@@ -494,6 +743,8 @@ function chunkPieces(chunk, state) {
   }
 }
 
+export const COMATE_QUOTA_ERROR = "comate_quota_exceeded"
+
 export function piecesOf(value, state) {
   if (!value || typeof value !== "object") return []
   if (value.kind === "delta-batch") {
@@ -505,7 +756,9 @@ export function piecesOf(value, state) {
     return [{ done: true, status: string(value.status), errorMessage: string(value.errorMessage) }]
   }
   if (value.type === "task_failed") {
-    return [{ done: true, status: "failed", errorMessage: string(value.errorMessage) || string(value.error) }]
+    const failure = { done: true, status: "failed", errorMessage: string(value.errorMessage) || string(value.error) }
+    if (value.errorCode === COMATE_QUOTA_ERROR) failure.errorCode = COMATE_QUOTA_ERROR
+    return [failure]
   }
   if (value.type === "stream_done") return [{ done: true, status: "stream_done", errorMessage: "" }]
   if (typeof value.kind === "string") return chunkPieces(value, state)

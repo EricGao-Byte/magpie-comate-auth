@@ -15,7 +15,7 @@ for(const path of ['.', '/tmp/with spaces', "/tmp/quo'te;$(touch NEVER)", '-flag
 test('none, missing bash, unknown tools, incompatible schemas and unsupported options stay errors',()=>{
  for(const [call,s] of [[{name:'list_dir',input:{}},spec([bash],{tool_choice:'none'})],[{name:'list_dir',input:{}},spec([])],[{name:'delete_file',input:{}},spec()],[{name:'list_dir',input:{recursive:true}},spec()],[{name:'list_dir',input:{path:'a',directory:'b'}},spec()],[{name:'list_dir',input:{path:'a\0b'}},spec()],[{name:'list_dir',input:{}},spec([{...bash,function:{...bash.function,parameters:{properties:{command:{type:'string'}},required:['command','unavailable']}}}])]])assert.throws(()=>clientToolCall(call,s))
 })
-for(const [nativeName,nativeInput] of [["list_dir",{target_directory:'/tmp/scratch'}],["run_command",{command:'printf ok'}],["list_dir",{depth:'2',target_directory:'/tmp/scratch',ignore_globs:'[]'}],["list_dir",{depth:'2',target_directory:'/tmp/scratch',ignore_globs:'["**/node_modules/**",".git"]'}]])for(const stream of [false,true])test(`translated calls correlate client bash results to original cloud ${nativeName} ${JSON.stringify(nativeInput)} (stream=${stream})`,async()=>{
+for(const [nativeName,nativeInput] of [["list_dir",{target_directory:'/tmp/scratch'}],["run_command",{command:'printf ok'}],["bash",{command:'printf ok',current_parameter_status:{command:'complete'}}],["list_dir",{depth:'2',target_directory:'/tmp/scratch',ignore_globs:'[]'}],["list_dir",{depth:'2',target_directory:'/tmp/scratch',ignore_globs:'["**/node_modules/**",".git"]'}]])for(const stream of [false,true])test(`translated calls correlate client bash results to original cloud ${nativeName} ${JSON.stringify(nativeInput)} (stream=${stream})`,async()=>{
  const requests=[];let execute=0
  const hooks=await ComateAuthPlugin({}, {fetchImpl:async(url,init)=>{
  const body=JSON.parse(init.body);requests.push({url,body});
@@ -30,6 +30,7 @@ for(const [nativeName,nativeInput] of [["list_dir",{target_directory:'/tmp/scrat
  if(!stream)call=(await first.json()).choices[0].message.tool_calls[0]
  else {const items=(await first.text()).split('\n').filter(l=>l.startsWith('data: {')).map(l=>JSON.parse(l.slice(6))).flatMap(e=>e.choices?.[0]?.delta?.tool_calls??[]);call={...items[0],function:{...items[0].function,arguments:items.map(i=>i.function.arguments??'').join('')}}}
  assert.equal(call.function.name,'bash');assert.match(JSON.parse(call.function.arguments).command,nativeName==='list_dir'?nativeInput.depth?/find/:/ls -la/:/printf ok/)
+ if (nativeName === 'bash') assert.deepEqual(JSON.parse(call.function.arguments), {command:'printf ok',description:'Run the requested command in the client'})
  messages.push({role:'assistant',tool_calls:[call]},{role:'tool',tool_call_id:call.id,content:'actual listing'})
  assert.equal((await request(false)).status,200)
  const last=requests.at(-1).body;assert.deepEqual(last.toolUseResults,[{id:'vendor-call',name:nativeName,params:nativeInput,success:true,message:'actual listing'}]);assert.equal(last.isFirstQuery,false)
@@ -55,4 +56,8 @@ test('run_command does not drop unsupported execution semantics or bypass none',
  for(const input of [{command:''},{command:'ls',cwd:'a',workdir:'b'},{command:'ls',timeout_ms:-1},{command:'ls',is_background:'true'},{command:'ls',sandbox_permissions:'danger-full-access'},{command:'ls',is_background:true}])assert.throws(()=>clientToolCall({name:'run_command',input},spec()))
  assert.throws(()=>clientToolCall({name:'run_command',input:{command:'ls'}},spec([bash],{tool_choice:'none'})))
  assert.throws(()=>clientToolCall({name:'run_command',input:{command:'ls'}},spec([])))
+})
+test('shell status metadata does not allow an unsupported execution option', () => {
+  const input = {command:'printf ok', current_parameter_status:'complete', sandbox_permissions:'danger-full-access'}
+  assert.throws(() => clientToolCall({name:'bash',input}, spec()), /unsupported options: sandbox_permissions/)
 })

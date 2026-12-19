@@ -6,6 +6,8 @@ export const SHELL_TOOLS = [
   { name: "exec_command", command: "cmd", cwd: ["workdir"], timeout: [] },
 ]
 
+export const validShellCommand = value => typeof value === "string" && value.trim() !== "" && !value.includes("\0")
+
 const FILE_PATHS = ["path", "file_path", "target_file", "target_path"]
 const fileFields = Object.fromEntries(FILE_PATHS.map(key => [key, FILE_PATHS]))
 const directoryFields = { target_directory: ["path", "directory"], directory: ["path", "target_directory"], path: ["target_directory", "directory"] }

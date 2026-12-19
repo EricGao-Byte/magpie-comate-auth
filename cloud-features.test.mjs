@@ -67,13 +67,17 @@ test("native tool results retain cloud ID, original parameters and stable aliase
   assert.doesNotMatch(c.query, /actual client result/)
 })
 
+function streamedToolCall(stream) {
+  const deltas = stream.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6))).flatMap(event => event.choices?.[0]?.delta?.tool_calls ?? [])
+  return { ...deltas[0], function: { ...deltas[0].function, arguments: deltas.map(delta => delta.function.arguments ?? "").join("") } }
+}
+
 test("streaming native calls are correlated before their results return", async () => {
   let step = 0
   const f = await fixture(body => step++ === 0 ? toolAnswer(body.tools[0].function.name) : answer("done"))
   const messages = [user("call")]
   const stream = await (await f.request(messages, { stream: true })).text()
-  const deltas = stream.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6))).flatMap(event => event.choices?.[0]?.delta?.tool_calls ?? [])
-  const call = { ...deltas[0], function: { ...deltas[0].function, arguments: deltas.map(delta => delta.function.arguments ?? "").join("") } }
+  const call = streamedToolCall(stream)
   messages.push({ role: "assistant", tool_calls: [call] }, { role: "tool", tool_call_id: call.id, content: "result" })
   await message(await f.request(messages))
   assert.equal(f.executions()[1].body.toolUseResults[0].id, "cloud-native-1")
@@ -189,7 +193,7 @@ test("a silent stream still fails on idle deadline and releases the session", as
 test("concurrent requests for the same session return 409 until cancel; different sessions remain independent", async () => {
   const f = await fixture(() => new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }))
   const first = await f.request([user("active")], { stream: true })
-  assert.equal((await f.request([user("collision")])).status, 409)
+  assert.equal((await f.request([user("active")])).status, 409)
   const independent = await f.request([user("other")], { stream: true }, "other")
   assert.equal(independent.status, 200)
   await first.body.cancel()
@@ -197,6 +201,80 @@ test("concurrent requests for the same session return 409 until cancel; differen
   const resumed = await f.request([user("retry")], { stream: true })
   assert.equal(resumed.status, 200)
   await resumed.body.cancel()
+})
+
+test("different conversation histories may reuse a client session header without sharing a cloud task", async () => {
+  let first = true
+  const f = await fixture(() => {
+    if (!first) return answer("independent reply")
+    first = false
+    return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } })
+  })
+  const initial = [user("original conversation")]
+  const pending = await f.request(initial, { stream: true })
+  assert.equal(pending.status, 200)
+  try {
+    const branch = [user("new conversation using a reused session header")]
+    const reply = await message(await f.request(branch))
+    await message(await f.request([...branch, reply, user("continue new conversation")]))
+    const [original, second, followup] = f.executions().map(call => call.body)
+    assert.notEqual(second.taskId, original.taskId)
+    assert.equal(followup.taskId, second.taskId)
+    assert.equal((await f.request(initial)).status, 409)
+    assert.equal(f.executions().length, 3)
+  } finally {
+    await pending.body.cancel()
+  }
+})
+
+test("Harness conversations sharing a permission message keep independent locks and native tool results", async () => {
+  const f = await fixture(body => body.isFirstQuery ? toolAnswer(body.tools[0].function.name) : answer("continued"))
+  const opening = [{ role: "system", content: "same workspace" }, user("same permission notice")]
+  const left = [...opening, user("question A"), user("shared context")]
+  const right = [...opening, user("question B"), user("shared context")]
+  const stream = await f.request(left, { stream: true })
+  try {
+    const reply = await message(await f.request(right))
+    const tool = (id, content) => ({ role: "tool", tool_call_id: id, content })
+    const rightNext = [...right, reply, tool(reply.tool_calls[0].id, "result B")]
+    await message(await f.request(rightNext))
+    assert.equal((await f.request(left)).status, 409)
+
+    const call = streamedToolCall(await stream.text())
+    await message(await f.request([...left, { role: "assistant", tool_calls: [call] }, tool(call.id, "result A")]))
+
+    const [a, b, bNext, aNext] = f.executions().map(call => call.body)
+    assert.notEqual(a.conversationId, b.conversationId)
+    assert.notEqual(a.taskId, b.taskId)
+    assert.equal(aNext.taskId, a.taskId)
+    assert.equal(bNext.taskId, b.taskId)
+    assert.equal(aNext.toolUseResults[0].message, "result A")
+    assert.equal(bNext.toolUseResults[0].message, "result B")
+  } finally {
+    if (!stream.bodyUsed) await stream.body.cancel()
+  }
+})
+
+test("reading a terminal stream error releases the same conversation before the client reads DONE", async () => {
+  let step = 0
+  const f = await fixture(() => step++ === 0 ? [{ content: { type: "EXCEPTION" } }] : answer("same conversation recovered"))
+  const messages = [user("retry this conversation")]
+  const first = await f.request(messages, { stream: true })
+  assert.equal(first.status, 200)
+  const reader = first.body.getReader()
+  try {
+    const decoder = new TextDecoder()
+    let output = ""
+    while (!output.includes('"error"')) {
+      const item = await reader.read()
+      assert.equal(item.done, false)
+      output += decoder.decode(item.value)
+    }
+    assert.doesNotMatch(output, /data: \[DONE\]/)
+    assert.equal((await message(await f.request(messages))).content, "same conversation recovered")
+  } finally {
+    await reader.cancel()
+  }
 })
 
 test("upload failure never submits an execute or contacts a desktop service", async () => {

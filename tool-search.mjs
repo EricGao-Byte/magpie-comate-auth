@@ -1,4 +1,4 @@
-import { normalizeArguments, ToolArgumentError } from "./tool-schema.mjs"
+import { normalizeArguments, ToolArgumentError, MissingToolArgumentError } from "./tool-schema.mjs"
 import { SHELL_TOOLS } from "./tool-profiles.mjs"
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'"
@@ -34,6 +34,7 @@ export function searchCall(call, spec) {
     if (Object.hasOwn(options, name) && options[name] !== normalized) throw new ToolArgumentError(`Ambiguous search option: ${name}`)
     options[name] = normalized
   }
+  if (options.pattern === undefined || options.pattern === "") throw new MissingToolArgumentError("Search requires a nonempty pattern")
   if (typeof options.pattern !== "string" || !options.pattern.length || Object.values(options).some(value => typeof value === "string" && value.includes("\0"))) throw new ToolArgumentError("Search requires a nonempty pattern and NUL-free string arguments")
   const targets = spec.tools.map(tool => ({ name: spec.byName.get(tool.function.name), schema: tool.function.parameters ?? {} }))
   const mode = options.output_mode ?? "content"

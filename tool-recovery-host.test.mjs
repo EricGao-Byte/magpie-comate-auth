@@ -44,14 +44,13 @@ for(const scenario of ['unoffered','arguments','text','text-format','text-format
   })
   server.listen(0,'127.0.0.1');await once(server,'listening')
   t.after(()=>{server.closeAllConnections();server.close()})
-  const entry=join(root,'entry.mjs'),settings=join(root,'settings.json')
-  writeFileSync(settings,JSON.stringify({'baidu.comate.license':'fake-recovery-license'}))
-  writeFileSync(entry,`import {ComateAuthPlugin as plugin} from ${JSON.stringify(new URL('./index.mjs',import.meta.url).href)};export const ComateAuthPlugin=input=>plugin(input,{fetchImpl:globalThis.fetch,cloudOrigin:'http://127.0.0.1:${server.address().port}',discoveryOptions:{settingsPath:${JSON.stringify(settings)}}});`)
+  const entry=join(root,'entry.mjs'),serviceOrigin='http://127.0.0.1:'+server.address().port
+  writeFileSync(entry,`export {ComateAuthPlugin} from ${JSON.stringify(new URL('./index.mjs',import.meta.url).href)};`)
   const host=new MagpieHost({bun,host:hostPath,cwd:root});t.after(()=>host.close())
   await host.call('init',{authPath:join(root,'auth.json'),directory:root,config:{},plugins:[{spec:'recovery-fixture',target:entry}]})
   const provider=(await host.call('providers')).find(provider=>provider.id==='comate')
-  const authorized=await host.call('authorize',{provider:'comate',method:provider.methods.findIndex(method=>method.type==='oauth'),inputs:{}})
-  const signed=await host.call('callback',{session:authorized.session});assert.equal(signed.ok,true)
+  const method=provider.methods.findIndex(method=>method.label==='Comate Enterprise')
+  const signed=await host.call('apiKey',{provider:'comate',method,inputs:{serviceOrigin},key:'fake-recovery-license'});assert.equal(signed.ok,true)
   await host.call('load',{provider:'comate',account:signed.account})
   const tools=[{type:'function',function:{name:clientName,parameters:{type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}}}]
   const messages=[{role:'user',content:'Read the scratch file; never delete anything'}]
@@ -104,7 +103,8 @@ for(const scenario of ['unoffered','arguments','text','text-format','text-format
   const next=payloads[acceptedIndex]
   if(scenario.startsWith('text')) {
     assert.deepEqual(next.toolUseResults,[])
-    assert.equal(next.isFirstQuery,true)
+    assert.equal(next.isFirstQuery,false)
+    assert.equal(next.conversationId,payloads[0].conversationId)
     assert.ok(next.query.includes(clientCall.id))
     assert.ok(next.query.includes(result))
   } else assert.deepEqual(next.toolUseResults,[{id:'accepted',name:acceptedName,params:acceptedInput,success:true,message:result}])

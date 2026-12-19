@@ -108,7 +108,7 @@ test("tool_choice none still returns text without emitting aliased client calls"
   const text = "ordinary answer"
   assert.deepEqual(parseToolCalls(text, none), { calls: [], content: text, invalid: "" })
   const marker = `${none.startTag}${JSON.stringify([{ name: none.tools[0].function.name, arguments: {} }])}${none.endTag}`
-  assert.deepEqual(parseToolCalls(marker, none), { calls: [], content: marker, invalid: "" })
+  assert.match(parseToolCalls(marker, none).invalid, /invalid request marker/)
 })
 
 test("parallel_tool_calls still accepts or rejects multiple aliased calls as requested", () => {
@@ -231,7 +231,7 @@ test("auto tool-call candidate is bounded and overflow becomes invalid", () => {
   assert.match(parser.finish().invalid, /tool call block is too large/)
 })
 
-test("marker strings inside JSON arguments remain data and other nonces never create calls", () => {
+test("marker strings inside JSON arguments remain data and foreign protocol markers are rejected", () => {
   const spec = specFor("auto")
   const key = `${spec.startTag}literal${spec.endTag}${spec.startTag}${spec.endTag}`
   const block = callBlock(spec, [{ name: spec.tools[0].function.name, arguments: { key } }])
@@ -248,8 +248,9 @@ test("marker strings inside JSON arguments remain data and other nonces never cr
     const emitted = other.push(text).map((p) => p.text).join("")
     const final = other.finish()
     assert.deepEqual(final.calls, [])
-    assert.equal(emitted + final.text, text)
-    assert.deepEqual(parseToolCalls(text, spec).calls, [])
+    assert.equal(emitted + final.text, "")
+    assert.match(final.invalid, /invalid request marker/)
+    assert.match(parseToolCalls(text, spec).invalid, /invalid request marker/)
   }
 })
 

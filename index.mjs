@@ -1,9 +1,9 @@
 import { randomUUID as nodeRandomUUID } from "node:crypto"
-import * as discovery from "./discovery.mjs"
-import { cloudHooks } from "./cloud.mjs"
+import { cloudHooks, enterpriseOrigin } from "./cloud.mjs"
 import { cookieIn, cookieOf, quotaOf, userOf } from "./web.mjs"
 import {
   buildQuery,
+  COMATE_QUOTA_ERROR,
   comatePieces,
   consumeComateSSE,
   events,
@@ -36,8 +36,8 @@ function safeMessage(message, secret) {
   return safe
 }
 
-function errorResponse(status, message, signIn, secret = "") {
-  return new Response(JSON.stringify({ error: { message: safeMessage(message, secret), type: "comate_error", code: status } }), {
+function errorResponse(status, message, signIn, secret = "", code = status) {
+  return new Response(JSON.stringify({ error: { message: safeMessage(message, secret), type: "comate_error", code } }), {
     status,
     headers: {
       "content-type": "application/json",
@@ -46,8 +46,8 @@ function errorResponse(status, message, signIn, secret = "") {
   })
 }
 
-function apiErrorChunk(message, secret) {
-  return `data: ${JSON.stringify({ error: { message: safeMessage(message, secret), type: "api_error", code: "comate_error" } })}\n\n`
+function apiErrorChunk(message, secret, code = "comate_error") {
+  return `data: ${JSON.stringify({ error: { message: safeMessage(message, secret), type: "api_error", code } })}\n\n`
 }
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"])
@@ -248,7 +248,11 @@ async function finished(chat, response, task, toolSpec, uuid, license) {
 
   if (result.terminal) task.finish()
   else await task.cancel()
-  if (!result.ok) { task.cleanup(); return errorResponse(502, result.error, "kept", license) }
+  if (!result.ok) {
+    task.cleanup()
+    const code = result.terminal?.errorCode
+    return errorResponse(code === COMATE_QUOTA_ERROR ? 429 : 502, result.error, "kept", license, code)
+  }
 
   const completion = completionResult(chat, result, toolSpec, uuid)
   if (completion.error) { task.cleanup(); return errorResponse(502, completion.error, "kept", license) }
@@ -271,6 +275,7 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
     yield chunks.encode({ role: "assistant" })
     let terminal = false
     let failed = ""
+    let failureCode
     try {
       for await (const piece of comatePieces(response.body)) {
         if (piece.text) {
@@ -287,26 +292,30 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
           terminal = true
           task.finish()
           if (piece.status !== "completed") failed = `Comate task failed: ${piece.errorMessage || piece.status || "unknown status"}`
+          failureCode = piece.errorCode
           break
         }
       }
       if (!terminal && !failed) failed = "Comate stream ended before a terminal task event."
       if (failed) {
         if (!terminal) await task.cancel()
-        yield apiErrorChunk(failed, license)
+        // Some clients stop reading at the first error and never pull DONE.
+        task.cleanup()
+        yield apiErrorChunk(failed, license, failureCode)
         yield chunks.done
         return
       }
 
       const final = parser.finish()
       if (final.invalid) {
+        task.cleanup()
         yield apiErrorChunk(`Comate did not produce a valid requested tool call: ${final.invalid}`, license)
         yield chunks.done
         return
       }
-      if (final.text) yield chunks.encode({ content: final.text })
       const calls = toolCallIds(final.calls, uuid)
       task.succeed?.(calls)
+      if (final.text) yield chunks.encode({ content: final.text })
       if (final.calls.length) {
         for (const [index, item] of calls.entries()) {
           yield chunks.encode({ tool_calls: [{ index, id: item.id, type: item.type, function: { name: item.function.name, arguments: "" } }] })
@@ -321,6 +330,7 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
     } catch (error) {
       if (task.cancelled) return
       if (!task.controller.signal.aborted) await task.cancel()
+      task.cleanup()
       yield apiErrorChunk(`Comate reply could not be read: ${error?.message ?? error}`, license)
       yield chunks.done
     } finally {
@@ -366,57 +376,21 @@ function streamed(chat, response, task, toolSpec, uuid, license) {
   })
 }
 
-function desktopSignIn(discoveryOptions) {
-  return {
-    url: "",
-    instructions: "Uses the Comate account already signed in on this computer.",
-    method: "auto",
-    async callback() {
-      let state
-      try {
-        state = discovery.readState(discoveryOptions)
-      } catch (error) {
-        return { type: "failed", error: error.message }
-      }
-      if (!state) return { type: "failed", error: "Comate isn't signed in on this computer." }
-      return {
-        type: "success",
-        refresh: "",
-        access: state.license,
-        expires: 0,
-        source: "comate",
-        accountId: state.username || SITE.name,
-        uid: state.username || "",
-      }
-    },
+function enterpriseSignIn(inputs) {
+  try {
+    return { type: "success", metadata: { connection: "enterprise", serviceOrigin: enterpriseOrigin(inputs?.serviceOrigin) } }
+  } catch {
+    return { type: "failed", error: "Enter the enterprise service address as an HTTP(S) origin without a path, credentials, query, or fragment." }
   }
 }
 
-function licenseSignIn() {
+function enterpriseAddressPrompt() {
   return {
-    type: "api",
-    label: "Comate license (paste)",
-    placeholder: "Comate license",
-    prompts: [
-      {
-        type: "text",
-        key: "license",
-        message: "Comate license (baidu.comate.license in Comate settings)",
-        validate: (value) => (string(value).trim() ? undefined : "Paste Comate's license"),
-      },
-
-    ],
-    authorize(inputs) {
-      const license = string(inputs?.license).trim()
-      if (!license) return { type: "failed", error: "Paste Comate's license" }
-      const rawPort = string(inputs?.port).trim()
-      const port = rawPort ? Number(rawPort) : 0
-      return {
-        type: "success",
-        key: license,
-        metadata: { ...(port ? { port } : {}), source: "comate-paste" },
-      }
-    },
+    type: "text",
+    key: "serviceOrigin",
+    message: "Enterprise service address",
+    placeholder: "https://comate.example.com:8443",
+    validate: value => enterpriseSignIn({ serviceOrigin: value }).error,
   }
 }
 
@@ -466,14 +440,24 @@ function cookieSignIn(options = {}) {
 }
 
 function makePlugin(options = {}) {
-  const discoveryOptions = { ...(options.discoveryOptions ?? options), port: 8741 }
   return async () => ({
     provider: { id: SITE.id },
     auth: {
       provider: SITE.id,
       methods: [
-        { type: "oauth", label: "Comate account (this computer)", authorize: async () => desktopSignIn(discoveryOptions) },
-        licenseSignIn(),
+        {
+          type: "api",
+          label: "Comate 登录",
+          placeholder: "Comate license",
+          authorize: async () => ({ type: "success", metadata: { connection: "public" } }),
+        },
+        {
+          type: "api",
+          label: "Comate Enterprise",
+          placeholder: "Enterprise Comate license",
+          prompts: [enterpriseAddressPrompt()],
+          authorize: async inputs => enterpriseSignIn(inputs),
+        },
         cookieSignIn(options),
       ],
     },
